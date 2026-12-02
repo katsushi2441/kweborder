@@ -67,6 +67,7 @@ function db(): PDO
         $cols = array_column($pdo->query('PRAGMA table_info(orders)')->fetchAll(), 'name');
         foreach (['carrier' => 'TEXT', 'ship_date' => 'TEXT'] as $c => $t) { if (!in_array($c, $cols, true)) { $pdo->exec("ALTER TABLE orders ADD COLUMN $c $t"); } }
         ai_schema($pdo);   // AI の操作記録（2026-12-03）。既存のDBにも足す
+        if (cfg('demo') && !$pdo->query('SELECT COUNT(*) FROM ai_log')->fetchColumn()) { seed_ai_demo($pdo); }
         if (cfg('demo')) { demo_reset_if_old($pdo); }
     }
     return $pdo;
@@ -150,16 +151,23 @@ function seed_demo(PDO $p): void
     $o3 = create_order($c2, 0, 0, [['A-101', 6], ['C-012', 5], ['D-440', 3]], '2026-10-05', '1018', '裏口に置いてください', 'fax',
         "さくら食堂\n〒460-0008 名古屋市中区栄9-8-7\n電話 052-000-5678", 'admin');
     set_status($o3, 'accepted', 'admin', '代理入力と同時に受注');
-    // AI（見本）の操作記録。AI が受注を探し、注文受付を確かめて、出荷の予定を入れた流れ（デモの AI の操作記録の画面用）
-    $o1no = (string)$p->query('SELECT no FROM orders WHERE id=1')->fetchColumn();
-    $o2no = (string)$p->query('SELECT no FROM orders WHERE id=' . $o2)->fetchColumn();
+    seed_ai_demo($p);
+}
+
+/** デモの AI（見本）の操作記録。AI が受注を探し、注文受付を確かめて、出荷の予定を入れた流れ（AIの操作記録の画面用） */
+function seed_ai_demo(PDO $p): void
+{
+    $o1 = $p->query("SELECT id, no FROM orders WHERE status='requested' ORDER BY id LIMIT 1")->fetch();
+    $o2 = $p->query("SELECT id, no FROM orders WHERE status='accepted' ORDER BY id LIMIT 1")->fetch();
+    if (!$o1 || !$o2) { return; }
+    $ship = ['ship_date' => date('Y-m-d', time() + 86400), 'carrier' => 'ヤマト運輸'];
     foreach ([
-        ['orders', ['status' => 'requested'], 1, '注文受付 1件'],
-        ['order', ['no' => $o1no], 1, $o1no . '（株式会社みなと食品・2行・25,860円）'],
-        ['orders', ['status' => 'accepted'], 1, '受注済 2件'],
-        ['set_ship', ['no' => $o2no, 'ship_date' => date('Y-m-d', time() + 86400), 'carrier' => 'ヤマト運輸'], 1, $o2no . ' の出荷の情報を保存'],
-    ] as $x) { ai_log('Claude（見本）', $x[0], $x[1], (bool)$x[2], $x[3]); }
-    save_ship($o2, ['ship_date' => date('Y-m-d', time() + 86400), 'carrier' => 'ヤマト運輸']);
+        ['orders', ['status' => 'requested'], '注文受付 1件'],
+        ['order', ['no' => $o1['no']], $o1['no'] . '（株式会社みなと食品）'],
+        ['orders', ['status' => 'accepted'], '受注済 2件'],
+        ['set_ship', ['no' => $o2['no']] + $ship, $o2['no'] . ' の出荷の情報を保存'],
+    ] as $x) { ai_log('Claude（見本）', $x[0], $x[1], true, $x[2]); }
+    save_ship((int)$o2['id'], $ship);
 }
 
 function demo_reset_if_old(PDO $p): void
