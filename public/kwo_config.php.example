@@ -11,4 +11,7 @@ return [
     'admin_mail' => 'eigyo@example.co.jp',          // 新しい注文・取引先の登録を知らせる先
     'demo'       => false,                          // 本番は false（メールを送る・データを消さない）
     'public_url' => 'https://example.co.jp/order/', // メールに書くURL
+    // AI（MCP）からの窓口 kwo_api.php の合言葉。空なら閉じている。作り方: php -r 'echo bin2hex(random_bytes(32));'
+    'api_token'    => '',
+    'api_readonly' => false,                        // true: AI は読むだけ
 ];
