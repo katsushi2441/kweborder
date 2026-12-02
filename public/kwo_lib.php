@@ -21,6 +21,8 @@ $KWO = [
     'public_url'  => '',
     'track_js'    => '',
     'buy_url'     => '',                               // 当社の公開デモだけ：導入版（商品ページ）へのリンク
+    'api_token'   => '',                               // AI（MCP）からの窓口 kwo_api.php の合言葉。空なら窓口は閉じている
+    'api_readonly'=> false,                            // true: AI は読むだけ（状態を進める・出荷の情報を入れるはできない）
 ];
 if (is_file(__DIR__ . '/kwo_config.php')) { $KWO = array_merge($KWO, (array)require __DIR__ . '/kwo_config.php'); }
 
@@ -64,6 +66,7 @@ function db(): PDO
         // 列の追加（2026-10-04 運送会社・出荷予定日）。既存のDBにも足す
         $cols = array_column($pdo->query('PRAGMA table_info(orders)')->fetchAll(), 'name');
         foreach (['carrier' => 'TEXT', 'ship_date' => 'TEXT'] as $c => $t) { if (!in_array($c, $cols, true)) { $pdo->exec("ALTER TABLE orders ADD COLUMN $c $t"); } }
+        ai_schema($pdo);   // AI の操作記録（2026-12-03）。既存のDBにも足す
         if (cfg('demo')) { demo_reset_if_old($pdo); }
     }
     return $pdo;
@@ -98,6 +101,7 @@ CREATE TABLE IF NOT EXISTS order_lines(
 CREATE TABLE IF NOT EXISTS status_log(order_id INTEGER, status TEXT, at TEXT, by_who TEXT, memo TEXT);
 CREATE TABLE IF NOT EXISTS login_fail(k TEXT, at TEXT);
 SQL);
+    ai_schema($p);
 }
 
 function rand_code(int $n = 8): string
@@ -146,6 +150,16 @@ function seed_demo(PDO $p): void
     $o3 = create_order($c2, 0, 0, [['A-101', 6], ['C-012', 5], ['D-440', 3]], '2026-10-05', '1018', '裏口に置いてください', 'fax',
         "さくら食堂\n〒460-0008 名古屋市中区栄9-8-7\n電話 052-000-5678", 'admin');
     set_status($o3, 'accepted', 'admin', '代理入力と同時に受注');
+    // AI（見本）の操作記録。AI が受注を探し、注文受付を確かめて、出荷の予定を入れた流れ（デモの AI の操作記録の画面用）
+    $o1no = (string)$p->query('SELECT no FROM orders WHERE id=1')->fetchColumn();
+    $o2no = (string)$p->query('SELECT no FROM orders WHERE id=' . $o2)->fetchColumn();
+    foreach ([
+        ['orders', ['status' => 'requested'], 1, '注文受付 1件'],
+        ['order', ['no' => $o1no], 1, $o1no . '（株式会社みなと食品・2行・25,860円）'],
+        ['orders', ['status' => 'accepted'], 1, '受注済 2件'],
+        ['set_ship', ['no' => $o2no, 'ship_date' => date('Y-m-d', time() + 86400), 'carrier' => 'ヤマト運輸'], 1, $o2no . ' の出荷の情報を保存'],
+    ] as $x) { ai_log('Claude（見本）', $x[0], $x[1], (bool)$x[2], $x[3]); }
+    save_ship($o2, ['ship_date' => date('Y-m-d', time() + 86400), 'carrier' => 'ヤマト運輸']);
 }
 
 function demo_reset_if_old(PDO $p): void
@@ -447,3 +461,94 @@ for(var i=0;i<5;i++)add();
 document.getElementById("addrow").addEventListener("click",add);
 })();
 ';
+
+
+/* ---------------- 状態を変えたときの取引先へのメール（管理画面と AI の窓口で共通） ---------------- */
+function status_mail(int $oid, string $to): void
+{
+    $st = db()->prepare('SELECT o.*, u.email, u.name FROM orders o LEFT JOIN users u ON u.id=o.user_id WHERE o.id=?'); $st->execute([$oid]); $o = $st->fetch();
+    if (!$o) { return; }
+    $si = ship_text($o);
+    $msg = ['accepted' => "ご注文 {$o['no']} を受注しました。出荷の手配を進めます。", 'preparing' => "ご注文 {$o['no']} の出荷を手配しています。",
+            'shipped' => "ご注文 {$o['no']} を出荷しました。", 'declined' => "ご注文 {$o['no']} は、お受けできませんでした。詳しくはご連絡します。",
+            'cancelled' => "ご注文 {$o['no']} を取り消しました。"][$to] ?? '';
+    if ($msg && $si !== '' && in_array($to, ['accepted', 'preparing', 'shipped'], true)) { $msg .= "\n" . str_replace('／', "\n", $si); }
+    if ($msg && $o['email']) { send_mail($o['email'], '【' . cfg('site') . '】' . KWO_STATUS[$to] . '（' . $o['no'] . '）', "{$o['name']} 様\n\n{$msg}\n" . base_url() . '?p=view&id=' . $oid); }
+}
+
+/* ---------------- AI（MCP）の窓口（2026-12-03） ----------------
+ * kwo_api.php が使う。AI ができるのは「受注を探す・見る」「状態を進める」「出荷の情報を入れる」と、取引先・商品を見ることだけ。
+ * 注文を消す・金額や明細を変える・取引先を承認する、はできない。AI の操作は1件ずつ ai_log に残し、管理画面の「AIの操作記録」で見られる。
+ */
+function ai_schema(PDO $p): void
+{
+    $p->exec('CREATE TABLE IF NOT EXISTS ai_log(id INTEGER PRIMARY KEY, at TEXT, agent TEXT, cmd TEXT, args TEXT, ok INTEGER, summary TEXT)');
+}
+function ai_log(string $agent, string $cmd, array $args, bool $ok, string $summary): void
+{
+    db()->prepare('INSERT INTO ai_log(at,agent,cmd,args,ok,summary) VALUES(?,?,?,?,?,?)')
+        ->execute([now(), mb_substr($agent, 0, 60), $cmd, json_encode($args, JSON_UNESCAPED_UNICODE), $ok ? 1 : 0, mb_substr($summary, 0, 300)]);
+}
+function ai_order_row(array $o): array
+{
+    return ['no' => $o['no'], 'status' => $o['status'], 'status_label' => KWO_STATUS[$o['status']] ?? $o['status'], 'company' => $o['cname'], 'company_code' => $o['ccode'],
+        'created' => $o['created'], 'want_date' => $o['want_date'], 'customer_po' => $o['customer_po'], 'ship_name' => $o['ship_name'], 'total' => $o['total'] === null ? null : (int)$o['total'],
+        'source' => SOURCE_LABEL[$o['source']] ?? $o['source'], 'ship_date' => $o['ship_date'], 'carrier' => $o['carrier'], 'tracking' => $o['tracking']];
+}
+function ai_find_order(string $no): array
+{
+    $st = db()->prepare('SELECT o.*, c.name cname, c.code ccode FROM orders o JOIN companies c ON c.id=o.company_id WHERE o.no=?'); $st->execute([$no]);
+    $o = $st->fetch();
+    if (!$o) { throw new RuntimeException('その受注番号の注文はありません: ' . $no); }
+    return $o;
+}
+/** AI の1回の呼び出し。戻り値は [結果の配列, 記録に残す要約] */
+function ai_call(string $cmd, array $in): array
+{
+    $p = db();
+    switch ($cmd) {
+        case 'orders':
+            $w = []; $a = [];
+            if (($s = (string)($in['status'] ?? '')) !== '') { if (!isset(KWO_STATUS[$s])) { throw new RuntimeException('status は ' . implode('・', array_keys(KWO_STATUS)) . ' のどれか'); } $w[] = 'o.status=?'; $a[] = $s; }
+            if (($c = trim((string)($in['company'] ?? ''))) !== '') { $w[] = '(c.name LIKE ? OR c.code=?)'; array_push($a, "%$c%", $c); }
+            if (($f = (string)($in['from'] ?? '')) !== '') { $w[] = 'o.created>=?'; $a[] = $f; }
+            if (($t = (string)($in['to'] ?? '')) !== '') { $w[] = 'o.created<?'; $a[] = date('Y-m-d', strtotime($t . ' +1 day')); }
+            if (($q = trim((string)($in['q'] ?? ''))) !== '') { $w[] = '(o.no LIKE ? OR o.customer_po LIKE ? OR o.ship_name LIKE ?)'; array_push($a, "%$q%", "%$q%", "%$q%"); }
+            $lim = max(1, min(200, (int)($in['limit'] ?? 50)));
+            $st = $p->prepare('SELECT o.*, c.name cname, c.code ccode FROM orders o JOIN companies c ON c.id=o.company_id' . ($w ? ' WHERE ' . implode(' AND ', $w) : '') . ' ORDER BY o.id DESC LIMIT ' . $lim);
+            $st->execute($a); $rows = array_map('ai_order_row', $st->fetchAll());
+            $cnt = $p->query('SELECT status, COUNT(*) n FROM orders GROUP BY status')->fetchAll(PDO::FETCH_KEY_PAIR);
+            return [['orders' => $rows, 'counts_by_status' => $cnt], (($s ?? '') !== '' ? KWO_STATUS[$s] . ' ' : '') . count($rows) . '件'];
+        case 'order':
+            $o = ai_find_order((string)($in['no'] ?? ''));
+            $lines = array_map(fn($l) => ['line' => (int)$l['line'], 'code' => $l['code'], 'name' => $l['name'], 'qty' => $l['qty'] + 0, 'unit' => $l['unit'], 'price' => $l['price'] === null ? null : (int)$l['price'], 'price_source' => PRICE_SRC[$l['price_src']] ?? '', 'amount' => $l['amount'] === null ? null : (int)$l['amount']], order_lines((int)$o['id']));
+            $lg = $p->prepare('SELECT at, status, by_who, memo FROM status_log WHERE order_id=? ORDER BY at'); $lg->execute([$o['id']]);
+            $log = array_map(fn($g) => ['at' => $g['at'], 'status' => KWO_STATUS[$g['status']] ?? $g['status'], 'by' => str_starts_with((string)$g['by_who'], 'customer') ? '取引先' : (str_starts_with((string)$g['by_who'], 'ai') ? 'AI' : '商社'), 'memo' => $g['memo']], $lg->fetchAll());
+            $r = ai_order_row($o) + ['ship_zip' => $o['ship_zip'], 'ship_addr' => $o['ship_addr'], 'ship_tel' => $o['ship_tel'], 'note' => $o['note'], 'admin_note' => $o['admin_note'],
+                'lines' => $lines, 'customer_entered_price' => in_array('customer', array_column(order_lines((int)$o['id']), 'price_src'), true), 'next' => KWO_NEXT[$o['status']] ?? [], 'log' => $log];
+            return [$r, $o['no'] . '（' . $o['cname'] . '・' . count($lines) . '行・' . number_format((int)$o['total']) . '円）'];
+        case 'set_status':
+            if (cfg('api_readonly')) { throw new RuntimeException('読むだけの設定です（api_readonly）'); }
+            $o = ai_find_order((string)($in['no'] ?? ''));
+            $to = (string)($in['to'] ?? '');
+            if (!isset(KWO_STATUS[$to])) { throw new RuntimeException('to は ' . implode('・', array_keys(KWO_STATUS)) . ' のどれか'); }
+            set_status((int)$o['id'], $to, 'ai', trim((string)($in['memo'] ?? '')), trim((string)($in['tracking'] ?? '')), ['ship_date' => (string)($in['ship_date'] ?? ''), 'carrier' => (string)($in['carrier'] ?? '')]);
+            status_mail((int)$o['id'], $to);
+            return [['ok' => true, 'no' => $o['no'], 'status' => $to, 'status_label' => KWO_STATUS[$to], 'mailed' => !cfg('demo')], $o['no'] . ' を「' . KWO_STATUS[$to] . '」に'];
+        case 'set_ship':
+            if (cfg('api_readonly')) { throw new RuntimeException('読むだけの設定です（api_readonly）'); }
+            $o = ai_find_order((string)($in['no'] ?? ''));
+            if (!in_array($o['status'], ['accepted', 'preparing', 'shipped', 'done'], true)) { throw new RuntimeException('出荷の情報は受注済にしてから入れられます'); }
+            save_ship((int)$o['id'], ['ship_date' => (string)($in['ship_date'] ?? ''), 'carrier' => (string)($in['carrier'] ?? ''), 'tracking' => (string)($in['tracking'] ?? '')]);
+            return [['ok' => true, 'no' => $o['no']], $o['no'] . ' の出荷の情報を保存'];
+        case 'companies':
+            $rows = $p->query("SELECT c.code, c.name, c.status, (SELECT COUNT(*) FROM orders o WHERE o.company_id=c.id) orders FROM companies c ORDER BY c.name")->fetchAll();
+            return [['companies' => $rows], count($rows) . '社'];
+        case 'products':
+            $q = trim((string)($in['q'] ?? ''));
+            $st = $p->prepare('SELECT code, name, unit, price, active FROM products' . ($q !== '' ? ' WHERE code LIKE ? OR name LIKE ?' : '') . ' ORDER BY code LIMIT 200');
+            $st->execute($q !== '' ? ["%$q%", "%$q%"] : []); $rows = $st->fetchAll();
+            return [['products' => $rows], count($rows) . '品番'];
+    }
+    throw new RuntimeException('知らない操作です: ' . $cmd);
+}

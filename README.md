@@ -47,6 +47,49 @@ PHP 8 と SQLite だけで動く。レンタルサーバーにフォルダごと
 
 `kwo_data/` と `kwo_config.php` は `.htaccess` で外から読めないようにしてある。
 
+## AI（MCP）からの窓口（2026-12-03）
+
+Claude Code・Claude Desktop・Codex などの AI から、受注を探す・見る・状態を進める・出荷の情報を入れることができます。
+
+```
+手元のPC                              サーバー
+Claude などの AI
+   ↓ MCP（標準入出力）
+kwo_mcp.php  ──HTTPS・合言葉──→  kwo_api.php → 受注のデータベース
+```
+
+- **できること**：受注を探す（状態・取引先・期間・番号）、1件を見る（明細・単価の出どころ・状態の記録）、状態を進める（取引先にメールが届く）、出荷予定日・運送会社・送り状番号を入れる、取引先・商品を見る
+- **できないこと**：注文を消す、金額・明細を変える、取引先を承認する。進められる状態は管理画面と同じ決まり（KWO_NEXT）
+- **記録**：AI の呼び出しは成否にかかわらず全部残り、管理画面の「AIの操作記録」で見られる。状態の記録には「AI」と出る
+
+### 1. サーバー側：合言葉を入れる
+
+`kwo_config.php` に `api_token` を入れます。空のままなら窓口は閉じています（404）。
+
+```php
+'api_token'    => '（php -r "echo bin2hex(random_bytes(32));" で作った文字列）',
+'api_readonly' => false,   // true にすると AI は読むだけ
+```
+
+必ず HTTPS の URL に置いてください。合言葉の間違いが15分に10回続くと止まります。
+
+### 2. 手元の PC：ブリッジを登録する
+
+`kwo_mcp.php` を手元の PC に置き（サーバーには不要。サーバーに置いてもブラウザからは 404）、AI に登録します。PHP 8 と curl が要ります。
+
+```bash
+claude mcp add kweborder \
+  -e KWO_URL=https://example.co.jp/order/kwo_api.php \
+  -e KWO_TOKEN=（サーバーに入れた合言葉） \
+  -e KWO_AGENT=Claude \
+  -- php /path/to/kwo_mcp.php
+```
+
+Claude Desktop は `claude_desktop_config.json` に `{"mcpServers":{"kweborder":{"command":"php","args":["/path/to/kwo_mcp.php"],"env":{"KWO_URL":"…","KWO_TOKEN":"…"}}}}`。
+手元でも書き込みの道具を出さないときは `KWO_MCP_READONLY=1`。
+
+道具：`kwo_orders`・`kwo_order`・`kwo_companies`・`kwo_products`・`kwo_set_status`・`kwo_set_ship`
+
 ## FAX で注文してくる取引先
 
 WEB に移れない取引先の FAX は、[Kurage OCR Work](https://github.com/katsushi2441/kocrwork) で読み取って受注にできる。

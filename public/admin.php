@@ -7,7 +7,7 @@ require __DIR__ . '/kwo_lib.php';
 sess();
 db();
 $p = (string)($_GET['p'] ?? 'orders');
-$NAV = [['admin.php?p=orders', '受注'], ['admin.php?p=new', '代理入力'], ['admin.php?p=companies', '取引先'], ['admin.php?p=products', '商品'], ['admin.php?p=logout', 'ログアウト']];
+$NAV = [['admin.php?p=orders', '受注'], ['admin.php?p=new', '代理入力'], ['admin.php?p=companies', '取引先'], ['admin.php?p=products', '商品'], ['admin.php?p=ailog', 'AIの操作記録'], ['admin.php?p=logout', 'ログアウト']];
 $HEAD = ['admin' => true, 'home' => 'admin.php', 'nav' => $NAV];
 
 function is_admin(): bool { return !empty($_SESSION['admin']); }
@@ -29,13 +29,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $oid = (int)$_POST['id']; $to = (string)$_POST['to'];
             $ship = ['ship_date' => (string)($_POST['ship_date'] ?? ''), 'carrier' => (string)($_POST['carrier'] ?? '')];
             set_status($oid, $to, 'admin', trim((string)($_POST['memo'] ?? '')), trim((string)($_POST['tracking'] ?? '')), $ship);
-            $st = db()->prepare('SELECT o.*, u.email, u.name FROM orders o LEFT JOIN users u ON u.id=o.user_id WHERE o.id=?'); $st->execute([$oid]); $o = $st->fetch();
-            $si = ship_text($o);
-            $msg = ['accepted' => "ご注文 {$o['no']} を受注しました。出荷の手配を進めます。", 'preparing' => "ご注文 {$o['no']} の出荷を手配しています。",
-                    'shipped' => "ご注文 {$o['no']} を出荷しました。", 'declined' => "ご注文 {$o['no']} は、お受けできませんでした。詳しくはご連絡します。",
-                    'cancelled' => "ご注文 {$o['no']} を取り消しました。"][$to] ?? '';
-            if ($msg && $si !== '' && in_array($to, ['accepted', 'preparing', 'shipped'], true)) { $msg .= "\n" . str_replace('／', "\n", $si); }
-            if ($msg && $o['email']) { send_mail($o['email'], '【' . cfg('site') . '】' . KWO_STATUS[$to] . '（' . $o['no'] . '）', "{$o['name']} 様\n\n{$msg}\n" . base_url() . '?p=view&id=' . $oid); }
+            status_mail($oid, $to);
             flash('「' . KWO_STATUS[$to] . '」にしました。'); go('admin.php?p=order&id=' . $oid);
         }
         if ($a === 'shipinfo') {
@@ -226,9 +220,25 @@ if ($p === 'order') {
     }
     $lg = db()->prepare('SELECT * FROM status_log WHERE order_id=? ORDER BY at'); $lg->execute([$o['id']]);
     echo '<h2>状態の記録</h2><div class="card"><ul style="margin:0;padding-left:1.2em">';
-    foreach ($lg as $g) { echo '<li>' . h($g['at']) . ' ' . badge($g['status']) . ' <span class="note">' . h(str_starts_with((string)$g['by_who'], 'customer') ? '取引先' : '商社') . '</span> ' . h($g['memo']) . '</li>'; }
+    foreach ($lg as $g) { echo '<li>' . h($g['at']) . ' ' . badge($g['status']) . ' <span class="note">' . h(str_starts_with((string)$g['by_who'], 'customer') ? '取引先' : (str_starts_with((string)$g['by_who'], 'ai') ? 'AI' : '商社')) . '</span> ' . h($g['memo']) . '</li>'; }
     echo '</ul></div><h2>社内メモ（取引先には見えない）</h2><div class="card"><form method="post">' . csrf_field() . '<input type="hidden" name="a" value="note"><input type="hidden" name="id" value="' . (int)$o['id'] . '">'
        . '<textarea name="admin_note" rows="3" aria-label="社内メモ">' . h($o['admin_note']) . '</textarea><p><button class="btn ghost sm">保存</button></p></form></div>';
+    page_foot(); exit;
+}
+
+if ($p === 'ailog') {
+    // AI（MCP）の操作記録（2026-12-03）。AI が何を見て、何を変えたかを全部残す
+    page_head('AIの操作記録｜管理', $HEAD);
+    $LAB = ['orders' => '受注を探す', 'order' => '受注を見る', 'set_status' => '状態を進める', 'set_ship' => '出荷の情報を入れる', 'companies' => '取引先を見る', 'products' => '商品を探す'];
+    echo '<h1>AIの操作記録</h1><p class="note">Claude などの AI が、MCP の窓口（kwo_api.php）からしたことです。AI は受注を探す・見る・状態を進める・出荷の情報を入れる、と取引先・商品を見ることだけができ、注文を消す・金額を変える・取引先を承認することはできません。'
+       . (cfg('demo') ? '<br>このデモでは窓口を開けていません。下の「Claude（見本）」の行は、AI が受注を探し、注文を見て、出荷の情報を入れた流れの見本です。' : (cfg('api_token') ? (cfg('api_readonly') ? '<br>いまの設定：<b>読むだけ</b>（api_readonly）' : '') : '<br>いまの設定：<b>窓口は閉じています</b>（kwo_config.php の api_token が空）')) . '</p>';
+    $rows = db()->query('SELECT * FROM ai_log ORDER BY id DESC LIMIT 200')->fetchAll();
+    echo '<div class="card tw"><table><tr><th>時刻</th><th>AI</th><th>操作</th><th>結果</th><th>内容</th></tr>';
+    foreach ($rows as $r) {
+        echo '<tr><td>' . h($r['at']) . '</td><td>' . h($r['agent']) . '</td><td>' . h($LAB[$r['cmd']] ?? $r['cmd']) . '<br><span class="note">' . h($r['args']) . '</span></td><td>' . ($r['ok'] ? '✓' : '<span class="src-customer">✕</span>') . '</td><td>' . h($r['summary']) . '</td></tr>';
+    }
+    if (!$rows) { echo '<tr><td colspan="5" class="note">まだ記録はありません。</td></tr>'; }
+    echo '</table></div>';
     page_foot(); exit;
 }
 
