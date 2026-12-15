@@ -43,7 +43,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         if ($a === 'bulk_accept') {
             $n = 0;
-            foreach ((array)($_POST['ids'] ?? []) as $oid) { try { set_status((int)$oid, 'accepted', 'admin', 'まとめて受注'); $n++; } catch (Throwable $e) {} }
+            foreach ((array)($_POST['ids'] ?? []) as $oid) { try { set_status((int)$oid, 'accepted', 'admin', 'まとめて受注'); status_mail((int)$oid, 'accepted'); $n++; } catch (Throwable $e) {} }
             flash($n . '件を受注済にしました。'); go('admin.php?p=orders&s=requested');
         }
         if ($a === 'company') {

@@ -61,7 +61,7 @@ function db(): PDO
     $new = !is_file($f);
     $pdo = new PDO('sqlite:' . $f, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
     $pdo->exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;');
-    if ($new) { schema($pdo); seed_demo($pdo); }
+    if ($new) { schema($pdo); if (cfg('demo')) { seed_demo($pdo); } }   // 見本のデータ（demo@example.com など）はデモのときだけ
     else {
         // 列の追加（2026-10-04 運送会社・出荷予定日）。既存のDBにも足す
         $cols = array_column($pdo->query('PRAGMA table_info(orders)')->fetchAll(), 'name');
@@ -243,6 +243,10 @@ function base_url(): string
 /** 単価を決める：得意先別の価格 → 標準単価 → （どちらも無ければ）null＝得意先が入力 */
 function price_for(int $company_id, string $code): array
 {
+    // 無効にした品番（扱いをやめた品）は、得意先別の価格・標準単価があっても使わず、得意先入力（単価要確認）にする
+    $st = db()->prepare('SELECT active FROM products WHERE code=?'); $st->execute([$code]);
+    $act = $st->fetchColumn();
+    if ($act !== false && (int)$act === 0) { return [null, 'customer']; }
     $st = db()->prepare('SELECT price FROM prices WHERE company_id=? AND code=?'); $st->execute([$company_id, $code]);
     $v = $st->fetchColumn();
     if ($v !== false) { return [(int)$v, 'master']; }
