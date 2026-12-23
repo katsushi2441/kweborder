@@ -186,7 +186,8 @@ function demo_reset_if_old(PDO $p): void
 function sess(): void
 {
     if (session_status() === PHP_SESSION_ACTIVE) { return; }
-    session_name('kwo');
+    // 置いたフォルダごとに別のセッションにする（同じホストに複数置いても、片方のログインでもう片方に入れない）
+    session_name('kwo_' . substr(hash('sha256', __DIR__), 0, 12));
     session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => !empty($_SERVER['HTTPS']) || ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https']);
     session_start();
 }
@@ -209,11 +210,21 @@ function too_many(string $k): bool
 }
 function fail(string $k): void { db()->prepare('INSERT INTO login_fail VALUES(?,?)')->execute([$k, now()]); }
 
+/* ---------------- ログインの印 ---------------- */
+/** 取引先の人の印：置いたフォルダ＋パスワードのハッシュ */
+function user_fp(string $pass_hash): string { return hash('sha256', __DIR__ . "\0" . $pass_hash); }
+/** 商社（管理者）の印：置いたフォルダ＋管理者の ID とパスワードの設定。設定を変えると入り直し */
+function admin_fp(): string { return hash('sha256', __DIR__ . "\0" . (string)cfg('admin_user') . "\0" . (string)cfg('admin_hash') . "\0" . (string)cfg('admin_pass')); }
+
 /* ---------------- 取引先ユーザー ---------------- */
 function me(): ?array
 {
     sess();
     if (empty($_SESSION['uid'])) { return null; }
+    // ログインの印は、その人のパスワード（ハッシュ）から作る。パスワードを変えると、ほかの端末のログインも切れる
+    $st = db()->prepare('SELECT pass_hash FROM users WHERE id=?'); $st->execute([$_SESSION['uid']]);
+    $ph = $st->fetchColumn();
+    if ($ph === false || !hash_equals(user_fp((string)$ph), (string)($_SESSION['ufp'] ?? ''))) { unset($_SESSION['uid'], $_SESSION['ufp']); return null; }
     $st = db()->prepare('SELECT u.*, c.name AS company, c.code AS company_code, c.status AS company_status, c.invite_code
                          FROM users u JOIN companies c ON c.id=u.company_id WHERE u.id=? AND u.active=1');
     $st->execute([$_SESSION['uid']]);

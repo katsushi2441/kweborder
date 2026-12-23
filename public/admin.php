@@ -10,7 +10,7 @@ $p = (string)($_GET['p'] ?? 'orders');
 $NAV = [['admin.php?p=orders', '受注'], ['admin.php?p=new', '代理入力'], ['admin.php?p=companies', '取引先'], ['admin.php?p=products', '商品'], ['admin.php?p=ailog', 'AIの操作記録'], ['admin.php?p=logout', 'ログアウト']];
 $HEAD = ['admin' => true, 'home' => 'admin.php', 'nav' => $NAV];
 
-function is_admin(): bool { return !empty($_SESSION['admin']); }
+function is_admin(): bool { return isset($_SESSION['admin']) && is_string($_SESSION['admin']) && hash_equals(admin_fp(), $_SESSION['admin']); }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_check();
@@ -22,7 +22,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $ok = hash_equals((string)cfg('admin_user'), (string)$_POST['user'])
                && (cfg('admin_hash') ? password_verify((string)$_POST['pass'], (string)cfg('admin_hash')) : hash_equals((string)cfg('admin_pass'), (string)$_POST['pass']));
             if (!$ok) { fail('admin'); throw new RuntimeException('IDかパスワードが違います'); }
-            session_regenerate_id(true); $_SESSION['admin'] = 1; go('admin.php');
+            session_regenerate_id(true); $_SESSION['admin'] = admin_fp(); go('admin.php');
         }
         if (!is_admin()) { go('admin.php'); }
         if ($a === 'status') {
@@ -78,7 +78,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                  ON CONFLICT(code) DO UPDATE SET name=excluded.name, unit=excluded.unit, price=excluded.price, active=excluded.active');
             foreach ($rows as $r) {
                 if (count($r) < 2 || trim($r[0]) === '') { continue; }
-                $price = isset($r[3]) && trim($r[3]) !== '' ? (int)str_replace(',', '', $r[3]) : null;
+                // 数字でない標準単価（「オープン」など）は空として扱う（0円にしない。注文では単価要確認になる）
+                $pv = isset($r[3]) ? str_replace(',', '', trim($r[3])) : '';
+                $price = $pv !== '' && is_numeric($pv) ? (int)$pv : null;
                 $st->execute([trim($r[0]), trim($r[1]), trim($r[2] ?? ''), $price, isset($r[4]) && trim($r[4]) === '0' ? 0 : 1]); $n++;
             }
             db()->commit(); flash($n . '件の商品を取り込みました。'); go('admin.php?p=products');

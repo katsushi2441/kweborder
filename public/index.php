@@ -39,6 +39,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$u['verified']) { throw new RuntimeException('メールアドレスの確認がまだです。登録のときに届いたメールのリンクを開いてください'); }
             session_regenerate_id(true);
             $_SESSION['uid'] = (int)$u['id'];
+            $_SESSION['ufp'] = user_fp((string)$u['pass_hash']);
             db()->prepare('UPDATE users SET last_login=? WHERE id=?')->execute([now(), $u['id']]);
             go('./?p=order');
         }
