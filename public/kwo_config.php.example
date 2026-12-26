@@ -13,5 +13,8 @@ return [
     'public_url' => 'https://example.co.jp/order/', // メールに書くURL
     // AI（MCP）からの窓口 kwo_api.php の合言葉。空なら閉じている。作り方: php -r 'echo bin2hex(random_bytes(32));'
     'api_token'    => '',
-    'api_readonly' => false,                        // true: AI は読むだけ
+    'api_readonly' => false,                        // true: AI は読むだけ（create_order・set_status・set_ship も使えない）
+    // 代理入力の画面（2026-12-27）
+    'proxy_initial'      => 'accepted',             // 「登録したときの状態」の初めの選択。'requested'（注文受付）にすると、受けるかを後で人が決める運用に向く
+    'proxy_require_name' => false,                  // true: 代理入力で「入力した人」を必須にする（状態の記録に名前が残る）
 ];

@@ -75,9 +75,15 @@ $WRITE = [
                           'ship_date' => $str('出荷予定日 YYYY-MM-DD（任意）'), 'carrier' => $str('運送会社（任意）'), 'tracking' => $str('送り状番号（任意）')], ['no', 'to'])],
     ['name' => 'kwo_set_ship', 'description' => '状態を変えずに、出荷予定日・運送会社・送り状番号を入れる（受注済から）。メールは送らない。空の項目は変えない。',
      'inputSchema' => $S(['no' => $str('受注番号'), 'ship_date' => $str('出荷予定日 YYYY-MM-DD（任意）'), 'carrier' => $str('運送会社（任意）'), 'tracking' => $str('送り状番号（任意）')], ['no'])],
+    ['name' => 'kwo_create_order', 'description' => 'FAX や電話で届いた注文を、取引先コードと明細から「注文受付」の状態で登録する（受注済にはしない。受けるかは人が kwo_set_status で決める）。単価は得意先別の価格→標準単価の順で決まり、無い品番だけ price を使う。price_needs_check が true なら単価を人に確かめること。取引先にメールは届かない。',
+     'inputSchema' => $S(['company' => $str('取引先コード（管理画面の「取引先」で付けたコード）'),
+                          'lines' => ['type' => 'array', 'description' => '明細 [{"code":"品番","qty":数量,"price":単価（任意）}]', 'items' => ['type' => 'object']],
+                          'ship_to' => $str('出荷先（任意）。空なら取引先の既定の出荷先。書くなら1行目に宛名、続けて〒・住所・TEL'),
+                          'want' => $str('希望納期 YYYY-MM-DD（任意）'), 'po' => $str('得意先の注文番号（任意）'), 'note' => $str('備考（任意）'),
+                          'source' => $str('届いた方法: fax・tel・mail・other（既定 fax）'), 'entered_by' => $str('確かめて登録した人の名前（任意・記録に残る）')], ['company', 'lines'])],
 ];
 if (!$READONLY) { $TOOLS = array_merge($TOOLS, $WRITE); }
-$MAP = ['kwo_orders' => 'orders', 'kwo_order' => 'order', 'kwo_companies' => 'companies', 'kwo_products' => 'products', 'kwo_set_status' => 'set_status', 'kwo_set_ship' => 'set_ship'];
+$MAP = ['kwo_orders' => 'orders', 'kwo_order' => 'order', 'kwo_companies' => 'companies', 'kwo_products' => 'products', 'kwo_set_status' => 'set_status', 'kwo_set_ship' => 'set_ship', 'kwo_create_order' => 'create_order'];
 
 function reply($id, array $result): void { fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $id, 'result' => $result], JSON_UNESCAPED_UNICODE) . "\n"); fflush(STDOUT); }
 function reply_err($id, int $code, string $msg): void { fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $id, 'error' => ['code' => $code, 'message' => $msg]], JSON_UNESCAPED_UNICODE) . "\n"); fflush(STDOUT); }
@@ -101,7 +107,7 @@ while (($line = fgets(STDIN)) !== false) {
         case 'tools/call':
             $name = (string)($m['params']['name'] ?? '');
             $args = (array)($m['params']['arguments'] ?? []);
-            if (!isset($MAP[$name]) || ($READONLY && in_array($name, ['kwo_set_status', 'kwo_set_ship'], true))) {
+            if (!isset($MAP[$name]) || ($READONLY && in_array($name, ['kwo_set_status', 'kwo_set_ship', 'kwo_create_order'], true))) {
                 reply($id, ['content' => [['type' => 'text', 'text' => 'この道具は使えません: ' . $name]], 'isError' => true]); break;
             }
             [$ok, $text] = kwo_api($MAP[$name], $args);

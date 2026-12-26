@@ -5,7 +5,7 @@
  * 手元の PC の kwo_mcp.php（MCP のブリッジ）が、ここを HTTPS で呼ぶ。
  * 合言葉は kwo_config.php の api_token。空なら窓口は閉じている（404 を返す）。
  * 呼び方: POST kwo_api.php  ヘッダ X-KWO-Token: <api_token>  本文 JSON {"cmd":"orders","args":{...},"agent":"Claude"}
- * できること（ai_call）: orders・order・set_status・set_ship・companies・products。注文を消す・金額や明細を変える操作は無い。
+ * できること（ai_call）: orders・order・set_status・set_ship・create_order（注文受付で登録・2026-12-27）・companies・products。注文を消す・金額や明細を変える操作は無い。
  * 呼び出しは成否にかかわらず ai_log に残る（管理画面の「AIの操作記録」）。
  */
 declare(strict_types=1);

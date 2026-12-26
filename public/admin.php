@@ -92,10 +92,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $uid = (int)($_POST['user'] ?? 0);
             if ($uid) { $st = db()->prepare('SELECT 1 FROM users WHERE id=? AND company_id=?'); $st->execute([$uid, $cid]); if (!$st->fetchColumn()) { $uid = 0; } }
             $src = (string)$_POST['source']; if (!isset(SOURCE_LABEL[$src]) || $src === 'web') { $src = 'other'; }
+            if (cfg('proxy_require_name') && trim((string)($_POST['entered_by'] ?? '')) === '') { throw new RuntimeException('入力した人の名前を入れてください'); }
             $lines = [];
             foreach ((array)($_POST['code'] ?? []) as $i => $code) { $lines[] = [$code, (float)str_replace(',', '', (string)($_POST['qty'][$i] ?? '0')), $_POST['price'][$i] ?? '']; }
             $oid = create_order($cid, $uid, (int)$_POST['shipto'], $lines, trim((string)$_POST['want']), trim((string)$_POST['po']), trim((string)$_POST['note']),
-                $src, (string)($_POST['free_ship'] ?? ''), 'admin');
+                $src, (string)($_POST['free_ship'] ?? ''), 'admin', trim((string)($_POST['entered_by'] ?? '')));
             if (($_POST['initial'] ?? '') === 'accepted') { set_status($oid, 'accepted', 'admin', '代理入力と同時に受注'); }
             flash('代理入力で受注を登録しました。'); go('admin.php?p=order&id=' . $oid);
         }
@@ -155,7 +156,10 @@ if ($p === 'new') {
        . '<label for="user">注文者（得意先の人）</label><select id="user" name="user"><option value="0">指定しない</option>';
     foreach ($us as $u) { echo '<option value="' . (int)$u['id'] . '">' . h($u['name'] . '（' . $u['email'] . '）') . '</option>'; }
     echo '</select><label for="want">希望納期</label><input id="want" name="want" type="date"><label for="po">得意先の注文番号</label><input id="po" name="po"><label for="note">備考</label><textarea id="note" name="note" rows="2"></textarea>'
-       . '<label for="initial">登録したときの状態</label><select id="initial" name="initial"><option value="accepted">受注済（注文を成立させる）</option><option value="requested">注文受付（あとで確かめる）</option></select></div></div>'
+       . '<label for="entered_by">入力した人' . (cfg('proxy_require_name') ? '（必須）' : '（任意）') . '</label><input id="entered_by" name="entered_by" maxlength="40"' . (cfg('proxy_require_name') ? ' required' : '') . '>'
+       . '<label for="initial">登録したときの状態</label><select id="initial" name="initial">' . (cfg('proxy_initial') === 'requested'
+           ? '<option value="requested">注文受付（あとで確かめる）</option><option value="accepted">受注済（注文を成立させる）</option>'
+           : '<option value="accepted">受注済（注文を成立させる）</option><option value="requested">注文受付（あとで確かめる）</option>') . '</select></div></div>'
        . '<p><button class="btn">この内容で受注を登録する</button> <span class="note">得意先の注文履歴にも出ます。</span></p></form>';
     page_foot(); exit;
 }

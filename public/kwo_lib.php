@@ -273,7 +273,7 @@ const PRICE_SRC = ['master' => '得意先別', 'standard' => '標準', 'customer
  * 注文を作る。$lines = [[品番, 数量, (得意先が入れた単価)], ...]
  * 品番が商品マスタに無い行も受ける（品名は品番のまま・単価は得意先入力）。商社が確認して受注済にする。
  */
-function create_order(int $cid, int $uid, int $shipto_id, array $lines, string $want, string $po, string $note, string $source = 'web', string $free_ship = '', string $by = ''): int
+function create_order(int $cid, int $uid, int $shipto_id, array $lines, string $want, string $po, string $note, string $source = 'web', string $free_ship = '', string $by = '', string $entered = ''): int
 {
     $p = db();
     if ($shipto_id > 0) {
@@ -313,7 +313,7 @@ function create_order(int $cid, int $uid, int $shipto_id, array $lines, string $
     }
     if ($n === 0) { $p->rollBack(); throw new RuntimeException('品番と数量を1行以上入れてください'); }
     $p->prepare('UPDATE orders SET total=? WHERE id=?')->execute([$total, $oid]);
-    $p->prepare('INSERT INTO status_log VALUES(?,?,?,?,?)')->execute([$oid, 'requested', now(), $by !== '' ? $by : 'customer:' . $uid, $source !== 'web' ? '商社が代理入力（' . (SOURCE_LABEL[$source] ?? $source) . '）' : '']);
+    $p->prepare('INSERT INTO status_log VALUES(?,?,?,?,?)')->execute([$oid, 'requested', now(), $by !== '' ? $by : 'customer:' . $uid, $source !== 'web' ? ($by === 'ai' ? 'AI が登録（' : '商社が代理入力（') . (SOURCE_LABEL[$source] ?? $source) . '）' . ($entered !== '' ? '・入力 ' . mb_substr($entered, 0, 40) : '') : '']);
     $p->commit();
     return $oid;
 }
@@ -564,6 +564,31 @@ function ai_call(string $cmd, array $in): array
             if (!in_array($o['status'], ['accepted', 'preparing', 'shipped', 'done'], true)) { throw new RuntimeException('出荷の情報は受注済にしてから入れられます'); }
             save_ship((int)$o['id'], ['ship_date' => (string)($in['ship_date'] ?? ''), 'carrier' => (string)($in['carrier'] ?? ''), 'tracking' => (string)($in['tracking'] ?? '')]);
             return [['ok' => true, 'no' => $o['no']], $o['no'] . ' の出荷の情報を保存'];
+        case 'create_order':   // 外（OCR Work の中継・AI）から注文を入れる。状態は必ず「注文受付」。受注済にするのは人（2026-12-27）
+            if (cfg('api_readonly')) { throw new RuntimeException('読むだけの設定です（api_readonly）'); }
+            $code = trim((string)($in['company'] ?? ''));
+            $st = $p->prepare("SELECT id, status FROM companies WHERE code=? AND code<>''"); $st->execute([$code]); $c = $st->fetch();
+            if (!$c) { throw new RuntimeException('取引先コードが見つかりません: ' . $code); }
+            if ($c['status'] !== 'active') { throw new RuntimeException('利用中ではない取引先です: ' . $code); }
+            $src = (string)($in['source'] ?? 'fax'); if (!isset(SOURCE_LABEL[$src]) || $src === 'web') { $src = 'other'; }
+            $lines = [];
+            foreach ((array)($in['lines'] ?? []) as $l) {
+                if (!is_array($l)) { continue; }
+                $lines[] = [(string)($l['code'] ?? ''), (float)str_replace(',', '', (string)($l['qty'] ?? '0')), isset($l['price']) ? (string)$l['price'] : ''];
+            }
+            if (count($lines) > 200) { throw new RuntimeException('明細は200行まで'); }
+            $ship = trim((string)($in['ship_to'] ?? ''));
+            $sid = 0;
+            if ($ship === '') {
+                $sh = $p->prepare('SELECT id FROM shipto WHERE company_id=? ORDER BY is_default DESC, id LIMIT 1'); $sh->execute([(int)$c['id']]);
+                $sid = (int)$sh->fetchColumn();
+            }
+            $oid = create_order((int)$c['id'], 0, $sid, $lines, trim((string)($in['want'] ?? '')), mb_substr(trim((string)($in['po'] ?? '')), 0, 100),
+                mb_substr(trim((string)($in['note'] ?? '')), 0, 1000), $src, $ship, 'ai', trim((string)($in['entered_by'] ?? '')));
+            $o = $p->prepare('SELECT o.*, c.name cname, c.code ccode FROM orders o JOIN companies c ON c.id=o.company_id WHERE o.id=?'); $o->execute([$oid]); $o = $o->fetch();
+            $need = in_array('customer', array_column(order_lines($oid), 'price_src'), true) || in_array(null, array_column(order_lines($oid), 'price'), true);
+            return [['ok' => true, 'no' => $o['no'], 'status' => 'requested', 'status_label' => KWO_STATUS['requested'], 'total' => (int)$o['total'], 'price_needs_check' => $need],
+                $o['no'] . '（' . $o['cname'] . '）を注文受付で登録'];
         case 'companies':
             $rows = $p->query("SELECT c.code, c.name, c.status, (SELECT COUNT(*) FROM orders o WHERE o.company_id=c.id) orders FROM companies c ORDER BY c.name")->fetchAll();
             return [['companies' => $rows], count($rows) . '社'];
