@@ -9,7 +9,7 @@ sess();
 db();
 $p = (string)($_GET['p'] ?? '');
 $me = me();
-$NAV_IN = [['./?p=order', '品番で注文'], ['./?p=history', '注文履歴'], ['./?p=shipto', '出荷先'], ['./?p=members', '会社の人'], ['./?p=logout', 'ログアウト']];
+$NAV_IN = [['./?p=order', '品番で注文'], ['./?p=history', '注文履歴'], ['./?p=ai', 'AI の窓口'], ['./?p=shipto', '出荷先'], ['./?p=members', '会社の人'], ['./?p=logout', 'ログアウト']];
 $NAV_OUT = [['./', 'ログイン'], ['./?p=register', '新規登録']];
 
 /* ---------- 品番の候補（JSON） ---------- */
@@ -41,7 +41,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['uid'] = (int)$u['id'];
             $_SESSION['ufp'] = user_fp((string)$u['pass_hash']);
             db()->prepare('UPDATE users SET last_login=? WHERE id=?')->execute([now(), $u['id']]);
-            go('./?p=order');
+            go(cfg('demo') && cfg('demo_set') === 'parts' ? './?p=ai' : './?p=order');
         }
         if ($a === 'register') {
             $email = strtolower(trim((string)$_POST['email']));
@@ -62,12 +62,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($cname === '') { throw new RuntimeException('会社名を入れるか、招待コードを入れてください'); }
                 db()->prepare('INSERT INTO companies(name,tel,status,invite_code,created) VALUES(?,?,?,?,?)')
                   ->execute([$cname, trim((string)($_POST['tel'] ?? '')), 'pending', rand_code(8), now()]);
-                $cid = (int)db()->lastInsertId();
+                $cid = (int)db()->lastInsertId(); $first = 1;   // 会社を登録した人が、はじめの「承認する人」（AI の窓口）
                 if (cfg('admin_mail')) { send_mail((string)cfg('admin_mail'), '【WEB受注】新しい取引先の登録：' . $cname, "会社名：{$cname}\n登録者：{$name}（{$email}）\n管理画面で承認してください。\n" . base_url() . 'admin.php?p=companies'); }
             }
             $tok = bin2hex(random_bytes(16));
-            db()->prepare('INSERT INTO users(company_id,email,pass_hash,name,verify_token,created) VALUES(?,?,?,?,?,?)')
-              ->execute([$cid, $email, password_hash($pass, PASSWORD_DEFAULT), $name, $tok, now()]);
+            db()->prepare('INSERT INTO users(company_id,email,pass_hash,name,verify_token,created,approver) VALUES(?,?,?,?,?,?,?)')
+              ->execute([$cid, $email, password_hash($pass, PASSWORD_DEFAULT), $name, $tok, now(), $first ?? 0]);
             send_mail($email, '【' . cfg('site') . '】メールアドレスの確認', "{$name} 様\n\n次のリンクを開くと登録が完了します。\n" . base_url() . '?p=verify&t=' . $tok);
             flash('確認のメールを送りました。メールのリンクを開くと登録が完了します。');
             go('./');
@@ -98,6 +98,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             foreach ((array)($_POST['code'] ?? []) as $i => $code) {
                 $lines[] = [$code, (float)str_replace(',', '', (string)($_POST['qty'][$i] ?? '0')), $_POST['price'][$i] ?? ''];
             }
+            if (credit_over((int)$me['company_id'], order_total_of((int)$me['company_id'], $lines))) { throw new RuntimeException('いまは、この金額のご注文を画面から受け付けられません。商社に連絡してください'); }
             $oid = create_order((int)$me['company_id'], (int)$me['id'], (int)$_POST['shipto'], $lines,
                 trim((string)$_POST['want']), trim((string)$_POST['po']), trim((string)$_POST['note']), 'web', (string)($_POST['free_ship'] ?? ''));
             $st = db()->prepare('SELECT no FROM orders WHERE id=?'); $st->execute([$oid]); $no = $st->fetchColumn();
@@ -112,6 +113,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
               ->execute([$me['company_id'], trim((string)$_POST['label']), $name, trim((string)$_POST['zip']), $addr, trim((string)$_POST['tel'])]);
             flash('出荷先を登録しました。'); go('./?p=shipto');
         }
+        if (in_array($a, ['ai_agree', 'ai_rules', 'ai_key', 'ai_revoke', 'ai_decide', 'approver'], true)) { buyer_post($a, $me); }
         if ($a === 'shipto_default' || $a === 'shipto_del') {
             $sid = (int)$_POST['id'];
             if ($a === 'shipto_default') {
@@ -182,17 +184,31 @@ if (!$me) {
             ['@type' => 'Question', 'name' => '注文はいつ成立しますか？', 'acceptedAnswer' => ['@type' => 'Answer', 'text' => '取引先が注文すると「注文受付」になり、商社が内容を確かめて「受注済」にした時点で成立し、出荷手配に進みます。']],
             ['@type' => 'Question', 'name' => '取引先ごとに価格を変えられますか？', 'acceptedAnswer' => ['@type' => 'Answer', 'text' => '得意先別の価格を登録すればそれを使い、無ければ標準単価、どちらも無い品番は取引先が単価を入力します。どの単価を使ったかは受注に記録されます。']],
         ]]]];
-    page_head('Kurage Web Order｜品番で注文できるBtoBのWEB受注（デモ）', ['nav' => $NAV_OUT, 'noindex' => false, 'og' => true, 'jsonld' => $ld]);
+    $parts = cfg('demo') && cfg('demo_set') === 'parts';
+    if ($parts) {
+        $d = '得意先の AI が、自社の価格で部品を探し、寸法・すきま・材質と似た品番との違いを並べて見積を取り、注文を申し込む窓口のデモです。上限額と人の承認があり、商社が受けたときに注文が成立します。';
+        $ld['@graph'][0]['description'] = $d;
+        $ld['@graph'][1]['mainEntity'] = array_map(fn($x) => ['@type' => 'Question', 'name' => $x[0], 'acceptedAnswer' => ['@type' => 'Answer', 'text' => $x[1]]], [
+            ['AI が注文すると、すぐに成立しますか？', 'しません。AI が送るのは申し込みで、商社が在庫などを確かめて「受注済」にしたときに成立します。'],
+            ['AI が頼みすぎたり、間違えたりしたらどうなりますか？', '1回と1か月の上限額・はじめての品番・いつもより多い数・同じ中身の申し込みは、買う会社の承認する人が見るまで商社に届きません。商社が受ける前なら、画面から取り消せます。'],
+            ['品番の読み違いは防げますか？', '寸法・すきま・材質と、似た品番との違いを並べて見せます。合っているかを決めるのは人です。']]);
+        page_head('AIから注文できる部品店｜得意先のAIの窓口と人の承認（Kurage Web Order のデモ）', ['nav' => $NAV_OUT, 'noindex' => false, 'og' => true, 'jsonld' => $ld, 'desc' => $d, 'ogp' => 'kwo_ogp_parts.png']);
+        echo '<h1>AI から注文できる部品店のデモ</h1><p>得意先の AI が、自社の価格で部品を探し、見積を取り、注文を申し込みます。AI の申し込みは、上限額や「はじめての品番」で人の承認に回り、商社が受けたときに成立します。</p>'
+           . '<ol class="flow"><li><b>AI が探す・見積もる</b>寸法・すきま・材質と、似た品番との違いを並べて返す</li><li><b>AI が申し込む</b>決めた範囲の中だけ。二重の申し込みは1件にする</li><li><b>買う会社の人が承認する</b>上限を超えた・はじめての品番・いつもより多い数</li><li><b>商社が受ける</b>在庫と与信を見て「受注済」にすると成立</li></ol>';
+    } else {
+        page_head('Kurage Web Order｜品番で注文できるBtoBのWEB受注（デモ）', ['nav' => $NAV_OUT, 'noindex' => false, 'og' => true, 'jsonld' => $ld]);
+    }
     if (cfg('demo')) {
         // デモの入口を2つ：発注する得意先の画面と、受注する商社の画面
-        echo '<h1>どちらの立場で試しますか？</h1><div class="grid2">'
-           . '<div class="card"><h2 style="margin-top:0">得意先（発注する側）として試す</h2><p class="note">品番で注文・出荷先を選ぶ・注文履歴を見る。デモの取引先「株式会社みなと食品」の佐藤さんとしてログインします。</p>'
+        echo '<h' . ($parts ? 2 : 1) . '>どちらの立場で試しますか？</h' . ($parts ? 2 : 1) . '><div class="grid2">'
+           . '<div class="card"><h2 style="margin-top:0">得意先（発注する側）として試す</h2><p class="note">' . ($parts ? 'AI の申し込みを承認する・AI に任せる範囲を決める・品番で注文する。デモの取引先「株式会社みなと精機」' : '品番で注文・出荷先を選ぶ・注文履歴を見る。デモの取引先「株式会社みなと食品」') . 'の佐藤さんとしてログインします。</p>'
            . '<form method="post">' . csrf_field() . '<input type="hidden" name="a" value="login"><input type="hidden" name="email" value="demo@example.com"><input type="hidden" name="pass" value="demo2026"><button class="btn">得意先として試す</button></form>'
            . '<p class="note" style="margin-top:8px">demo@example.com ／ demo2026</p></div>'
-           . '<div class="card"><h2 style="margin-top:0">商社（受注する側）として試す</h2><p class="note">受注一覧・受注済にする・出荷済にする・CSV・得意先の代わりに注文を登録（代理入力）・取引先と価格の管理。</p>'
+           . '<div class="card"><h2 style="margin-top:0">商社（受注する側）として試す</h2><p class="note">' . ($parts ? 'AI の申し込みの中身を見て受注済にする・取引先ごとに AI の窓口を開ける・与信の枠・AI の操作記録。' : '受注一覧・受注済にする・出荷済にする・CSV・得意先の代わりに注文を登録（代理入力）・取引先と価格の管理。') . '</p>'
            . '<form method="post" action="admin.php">' . csrf_field() . '<input type="hidden" name="a" value="login"><input type="hidden" name="user" value="admin"><input type="hidden" name="pass" value="demo2026"><button class="btn">商社として試す</button></form>'
            . '<p class="note" style="margin-top:8px">admin ／ demo2026</p></div></div>'
            . '<p class="note">新しい会社として登録する流れを試すなら <a href="./?p=register">新規登録</a>（デモではメールを送らず、確認のリンクを画面に出します）。</p>'
+           . ($parts ? '<p class="note">食材の卸の見本で、人が画面から注文するところを見るなら <a href="https://proto.exbridge.jp/kweborder/">こちらのデモ</a>。</p>' : '')
            . (cfg('buy_url') ? '<p><a class="btn ghost" href="' . h(cfg('buy_url')) . '">自社のサーバーに置く導入版を見る（Kurage App Store）</a></p>' : '');
     }
     echo '<div class="grid2"><div><h2>取引先の方のログイン</h2><div class="card"><form method="post">' . csrf_field() . '<input type="hidden" name="a" value="login">'
@@ -207,12 +223,15 @@ if (!$me) {
        . '<li>得意先別の価格 → 標準単価 → 取引先が入力、の順で単価を決める</li>'
        . '<li>商社が「受注済」にした時点で成立。出荷手配中・出荷済まで状態が見える</li>'
        . '<li>FAX・電話の注文は、商社が得意先の代わりに登録（代理入力）</li>'
-       . '<li>商社側は受注一覧・ステータス管理・CSVで基幹へ</li></ul></div></div></div>';
+       . '<li>商社側は受注一覧・ステータス管理・CSVで基幹へ</li>'
+       . '<li>得意先の AI が、自社の価格で部品を探し、見積を取り、注文を申し込める（上限額と人の承認つき）</li></ul></div></div></div>';
     page_foot(); exit;
 }
 
 $cid = (int)$me['company_id'];
 $pending = $me['company_status'] !== 'active';
+if ($p === 'ai') { buyer_page($me, $NAV_IN); exit; }
+if ($p === 'ai_req') { buyer_page_request($me, $NAV_IN); exit; }
 
 if ($p === 'shipto') {
     page_head('出荷先｜' . cfg('site'), ['nav' => $NAV_IN]);
@@ -232,10 +251,12 @@ if ($p === 'shipto') {
 
 if ($p === 'members') {
     page_head('会社の人｜' . cfg('site'), ['nav' => $NAV_IN]);
-    $st = db()->prepare('SELECT name, email, verified, last_login FROM users WHERE company_id=? AND active=1 ORDER BY id'); $st->execute([$cid]);
+    $st = db()->prepare('SELECT id, name, email, verified, last_login, approver FROM users WHERE company_id=? AND active=1 ORDER BY id'); $st->execute([$cid]);
     echo '<h1>' . h($me['company']) . 'の人</h1><div class="card"><p>同じ会社の人を増やすときは、この<b>招待コード</b>を伝えて、新規登録の画面で入れてもらってください。</p>'
-       . '<p style="font-size:22px;font-weight:800;letter-spacing:.08em">' . h($me['invite_code']) . '</p></div><div class="card tw"><table><tr><th>お名前</th><th>メールアドレス</th><th>最後のログイン</th></tr>';
-    foreach ($st as $u) { echo '<tr><td>' . h($u['name']) . '</td><td>' . h($u['email']) . ($u['verified'] ? '' : '（確認待ち）') . '</td><td>' . h($u['last_login'] ?? '—') . '</td></tr>'; }
+       . '<p style="font-size:22px;font-weight:800;letter-spacing:.08em">' . h($me['invite_code']) . '</p></div><div class="card tw"><table><tr><th>お名前</th><th>メールアドレス</th><th>最後のログイン</th><th>AI の申し込みを承認する人</th></tr>';
+    $rl = buyer_rule($cid);
+    foreach ($st as $u) { echo '<tr><td>' . h($u['name']) . '</td><td>' . h($u['email']) . ($u['verified'] ? '' : '（確認待ち）') . '</td><td>' . h($u['last_login'] ?? '—') . '</td><td>' . ($u['approver'] ? '承認する人' : '—')
+        . ($me['approver'] && $rl['opened'] ? ' <form method="post" style="display:inline">' . csrf_field() . '<input type="hidden" name="a" value="approver"><input type="hidden" name="id" value="' . (int)$u['id'] . '">' . ($u['approver'] ? '' : '<input type="hidden" name="on" value="1">') . '<button class="btn ghost sm">' . ($u['approver'] ? '外す' : '承認する人にする') . '</button></form>' : '') . '</td></tr>'; }
     echo '</table></div>';
     page_foot(); exit;
 }
@@ -247,7 +268,7 @@ if ($p === 'history' || $p === 'view') {
         if (!$o) { http_response_code(404); page_head('見つかりません', ['nav' => $NAV_IN]); echo '<h1>注文が見つかりません</h1>'; page_foot(); exit; }
         page_head('注文 ' . $o['no'] . '｜' . cfg('site'), ['nav' => $NAV_IN]);
         echo '<h1>注文 ' . h($o['no']) . ' ' . badge($o['status']) . '</h1><div class="grid2"><div class="card"><b>出荷先</b><br>' . h($o['ship_name']) . '<br>〒' . h($o['ship_zip']) . ' ' . h($o['ship_addr']) . '<br>' . h($o['ship_tel']) . '</div>'
-           . '<div class="card">注文日時 ' . h($o['created']) . '<br>注文者 ' . h($o['uname'] ?? '商社が代理入力（' . (SOURCE_LABEL[$o['source']] ?? '') . '）') . '<br>希望納期 ' . h($o['want_date'] ?: '—') . '<br>御社の注文番号 ' . h($o['customer_po'] ?: '—')
+           . '<div class="card">注文日時 ' . h($o['created']) . '<br>注文者 ' . h($o['uname'] ?? '商社が代理入力（' . (SOURCE_LABEL[$o['source']] ?? '') . '）') . ($o['source'] === 'ai' ? '（<b>AI の申し込み</b>）' : '') . '<br>希望納期 ' . h($o['want_date'] ?: '—') . '<br>御社の注文番号 ' . h($o['customer_po'] ?: '—')
            . (ship_text($o) !== '' ? '<br><b>' . h(ship_text($o)) . '</b>' : '') . '<br>備考 ' . h($o['note'] ?: '—') . '</div></div>';
         echo '<div class="card tw"><table><tr><th>行</th><th>品番</th><th>品名</th><th class="n">数量</th><th>単位</th><th class="n">単価</th><th>単価の出どころ</th><th class="n">金額</th></tr>';
         foreach (order_lines((int)$o['id']) as $l) {

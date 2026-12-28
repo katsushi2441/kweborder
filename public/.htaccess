@@ -6,3 +6,10 @@ DirectoryIndex index.php
 <Files "kwo_lib.php">
   Require all denied
 </Files>
+<Files "kwo_buyer_lib.php">
+  Require all denied
+</Files>
+# 鍵を Authorization: Bearer で送る AI のため（CGI で動くサーバーではこのヘッダーが落ちる）
+<IfModule mod_setenvif.c>
+  SetEnvIf Authorization "(.+)" HTTP_AUTHORIZATION=$1
+</IfModule>

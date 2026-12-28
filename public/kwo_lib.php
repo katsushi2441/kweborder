@@ -23,8 +23,14 @@ $KWO = [
     'buy_url'     => '',                               // 当社の公開デモだけ：導入版（商品ページ）へのリンク
     'api_token'   => '',                               // AI（MCP）からの窓口 kwo_api.php の合言葉。空なら窓口は閉じている
     'api_readonly'=> false,                            // true: AI は読むだけ（状態を進める・出荷の情報を入れるはできない）
+    // 得意先の AI の窓口 kwo_buyer.php（1.1.0・2026-12-29）。取引先ごとに、管理画面で開けるまで閉じている
+    'buyer_calls_per_day'   => 500,                    // 鍵1つの1日の呼び出しの上限
+    'buyer_submits_per_day' => 20,                     // 鍵1つの1日の申し込みの上限
+    'buyer_terms' => '',                               // 得意先が使い始めるときに確かめる決まり。空なら既定の文
+    'demo_set'    => 'food',                           // デモの見本: food（食材）・parts（機械部品と AI の窓口）
 ];
 if (is_file(__DIR__ . '/kwo_config.php')) { $KWO = array_merge($KWO, (array)require __DIR__ . '/kwo_config.php'); }
+require_once __DIR__ . '/kwo_buyer_lib.php';
 
 const KWO_STATUS = [
     'requested' => '注文受付',
@@ -59,16 +65,18 @@ function db(): PDO
     $f = cfg('db');
     if (!is_dir(dirname($f))) { mkdir(dirname($f), 0775, true); }
     $new = !is_file($f);
-    $pdo = new PDO('sqlite:' . $f, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
-    $pdo->exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;');
-    if ($new) { schema($pdo); if (cfg('demo')) { seed_demo($pdo); } }   // 見本のデータ（demo@example.com など）はデモのときだけ
+    $pdo = new PDO('sqlite:' . $f, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_STATEMENT_CLASS => [KwoStatement::class]]);
+    $pdo->exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;');
+    $pdo->sqliteCreateFunction('code_key', 'code_key', 1);
+    if ($new) { schema($pdo); if (cfg('demo')) { cfg('demo_set') === 'parts' ? seed_parts($pdo) : seed_demo($pdo); } }   // 見本のデータ（demo@example.com など）はデモのときだけ
     else {
         // 列の追加（2026-10-04 運送会社・出荷予定日）。既存のDBにも足す
         $cols = array_column($pdo->query('PRAGMA table_info(orders)')->fetchAll(), 'name');
         foreach (['carrier' => 'TEXT', 'ship_date' => 'TEXT'] as $c => $t) { if (!in_array($c, $cols, true)) { $pdo->exec("ALTER TABLE orders ADD COLUMN $c $t"); } }
         ai_schema($pdo);   // AI の操作記録（2026-12-03）。既存のDBにも足す
-        if (cfg('demo') && !$pdo->query('SELECT COUNT(*) FROM ai_log')->fetchColumn()) { seed_ai_demo($pdo); }
-        if (cfg('demo')) { demo_reset_if_old($pdo); }
+        buyer_schema($pdo);   // 得意先の AI の窓口（1.1.0）。既存のDBにも足す
+        if (cfg('demo') && cfg('demo_set') !== 'parts' && !$pdo->query('SELECT COUNT(*) FROM ai_log')->fetchColumn()) { seed_ai_demo($pdo); }
+        if (cfg('demo') && demo_reset_if_old($pdo)) { $pdo = null; return db(); }
     }
     return $pdo;
 }
@@ -103,6 +111,7 @@ CREATE TABLE IF NOT EXISTS status_log(order_id INTEGER, status TEXT, at TEXT, by
 CREATE TABLE IF NOT EXISTS login_fail(k TEXT, at TEXT);
 SQL);
     ai_schema($p);
+    buyer_schema($p);
 }
 
 function rand_code(int $n = 8): string
@@ -170,16 +179,19 @@ function seed_ai_demo(PDO $p): void
     save_ship((int)$o2['id'], $ship);
 }
 
-function demo_reset_if_old(PDO $p): void
+/** 1日たった見本を消す。画面は開き直し、AI の窓口（KWO_API）は true を返して作り直す */
+function demo_reset_if_old(PDO $p): bool
 {
     $s = $p->query("SELECT v FROM meta WHERE k='seeded'")->fetchColumn();
     if ($s && strtotime((string)$s) < time() - 86400) {
         $f = cfg('db');
-        $p = null;
+        $p = null; clearstatcache();
         foreach ([$f, $f . '-wal', $f . '-shm'] as $x) { if (is_file($x)) { @unlink($x); } }
+        if (defined('KWO_API')) { return true; }
         header('Location: ' . ($_SERVER['REQUEST_URI'] ?? './'));
         exit;
     }
+    return false;
 }
 
 /* ---------------- セッション・CSRF ---------------- */
@@ -236,6 +248,7 @@ function me(): ?array
 function send_mail(string $to, string $subject, string $body): void
 {
     if (cfg('demo')) {
+        if (defined('KWO_API')) { return; }   // AI の窓口には画面が無い
         flash("（デモのためメールは送っていません。本番では {$to} に次のメールが届きます）\n件名：{$subject}\n\n{$body}", 'mail');
         return;
     }
@@ -266,14 +279,14 @@ function price_for(int $company_id, string $code): array
     if ($v !== false && $v !== null) { return [(int)$v, 'standard']; }
     return [null, 'customer'];
 }
-const SOURCE_LABEL = ['web' => 'WEB', 'fax' => 'FAX', 'tel' => '電話', 'mail' => 'メール', 'other' => 'その他'];
+const SOURCE_LABEL = ['web' => 'WEB', 'ai' => '得意先のAI', 'fax' => 'FAX', 'tel' => '電話', 'mail' => 'メール', 'other' => 'その他'];
 const PRICE_SRC = ['master' => '得意先別', 'standard' => '標準', 'customer' => '得意先入力'];
 
 /**
  * 注文を作る。$lines = [[品番, 数量, (得意先が入れた単価)], ...]
  * 品番が商品マスタに無い行も受ける（品名は品番のまま・単価は得意先入力）。商社が確認して受注済にする。
  */
-function create_order(int $cid, int $uid, int $shipto_id, array $lines, string $want, string $po, string $note, string $source = 'web', string $free_ship = '', string $by = '', string $entered = ''): int
+function create_order(int $cid, int $uid, int $shipto_id, array $lines, string $want, string $po, string $note, string $source = 'web', string $free_ship = '', string $by = '', string $entered = '', string $memo = ''): int
 {
     $p = db();
     if ($shipto_id > 0) {
@@ -313,7 +326,7 @@ function create_order(int $cid, int $uid, int $shipto_id, array $lines, string $
     }
     if ($n === 0) { $p->rollBack(); throw new RuntimeException('品番と数量を1行以上入れてください'); }
     $p->prepare('UPDATE orders SET total=? WHERE id=?')->execute([$total, $oid]);
-    $p->prepare('INSERT INTO status_log VALUES(?,?,?,?,?)')->execute([$oid, 'requested', now(), $by !== '' ? $by : 'customer:' . $uid, $source !== 'web' ? ($by === 'ai' ? 'AI が登録（' : '商社が代理入力（') . (SOURCE_LABEL[$source] ?? $source) . '）' . ($entered !== '' ? '・入力 ' . mb_substr($entered, 0, 40) : '') : '']);
+    $p->prepare('INSERT INTO status_log VALUES(?,?,?,?,?)')->execute([$oid, 'requested', now(), $by !== '' ? $by : 'customer:' . $uid, $memo !== '' ? $memo : ($source !== 'web' ? ($by === 'ai' ? 'AI が登録（' : '商社が代理入力（') . (SOURCE_LABEL[$source] ?? $source) . '）' . ($entered !== '' ? '・入力 ' . mb_substr($entered, 0, 40) : '') : '')]);
     $p->commit();
     return $oid;
 }
@@ -412,7 +425,7 @@ function page_head(string $title, array $o = []): void
     if (!empty($o['og'])) {
         $u = h(base_url());
         echo '<link rel="canonical" href="' . $u . '"><meta property="og:type" content="website"><meta property="og:title" content="' . h($title) . '">'
-           . '<meta property="og:description" content="' . h($desc) . '"><meta property="og:url" content="' . $u . '"><meta property="og:image" content="' . $u . 'kwo_ogp.png">'
+           . '<meta property="og:description" content="' . h($desc) . '"><meta property="og:url" content="' . $u . '"><meta property="og:image" content="' . $u . h($o['ogp'] ?? 'kwo_ogp.png') . '">'
            . '<meta property="og:locale" content="ja_JP"><meta name="twitter:card" content="summary_large_image">';
         if (!empty($o['jsonld'])) { echo '<script type="application/ld+json">' . json_encode($o['jsonld'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . '</script>'; }
     }
@@ -463,6 +476,12 @@ table.lines input{padding:6px 8px}table.lines{min-width:620px}
 .filters{display:flex;gap:8px;flex-wrap:wrap;align-items:end}.filters>div{min-width:140px}
 footer{border-top:1px solid var(--line);background:#fff;font-size:12.5px;color:var(--mut)}
 .src-customer{color:#a05a00;font-weight:700}
+.spec{display:inline-block;margin:2px 10px 2px 0;font-size:13px}.spec i{font-style:normal;color:var(--mut);margin-right:5px;font-size:12px}
+th.n{text-align:right}table.req{min-width:560px}td.n{white-space:nowrap}
+@media(max-width:720px){table.req{min-width:0}.req tr{display:block;border-bottom:1px solid var(--line);padding:6px 0}.req tr.hd{display:none}.req td,.req th{display:block;border:0;padding:2px 0;background:none;text-align:left!important}.req td.n:before{content:attr(data-l)"　";color:var(--mut);font-size:12px}.req td.n br{display:none}.req td.n{font-size:15px}}
+.req details{margin-top:6px;font-size:13px}.req summary{cursor:pointer;color:var(--teal-d);font-weight:700}.sim{margin:4px 0 0;padding-left:1.2em}
+.flow{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;list-style:none;padding:0;counter-reset:f}.flow li{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;font-size:13px;counter-increment:f}.flow b{display:block;font-size:15px}.flow b:before{content:counter(f)" ";color:var(--teal)}@media(max-width:720px){.flow{grid-template-columns:1fr}}
+.ck{display:flex;gap:8px;align-items:flex-start;font-size:14px}.ck input{width:auto;margin-top:6px}.key{display:block;background:#f1f5f7;border-radius:8px;padding:8px 10px;margin:6px 0;font-size:12.5px;overflow-wrap:anywhere}
 CSS;
 }
 
@@ -570,7 +589,7 @@ function ai_call(string $cmd, array $in): array
             $st = $p->prepare("SELECT id, status FROM companies WHERE code=? AND code<>''"); $st->execute([$code]); $c = $st->fetch();
             if (!$c) { throw new RuntimeException('取引先コードが見つかりません: ' . $code); }
             if ($c['status'] !== 'active') { throw new RuntimeException('利用中ではない取引先です: ' . $code); }
-            $src = (string)($in['source'] ?? 'fax'); if (!isset(SOURCE_LABEL[$src]) || $src === 'web') { $src = 'other'; }
+            $src = (string)($in['source'] ?? 'fax'); if (!isset(SOURCE_LABEL[$src]) || $src === 'web' || $src === 'ai') { $src = 'other'; }
             $lines = [];
             foreach ((array)($in['lines'] ?? []) as $l) {
                 if (!is_array($l)) { continue; }

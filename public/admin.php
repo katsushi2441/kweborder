@@ -58,13 +58,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             flash('取引先を更新しました。'); go('admin.php?p=company&id=' . $id);
         }
+        if ($a === 'buyer') {
+            // 得意先の AI の窓口を開ける・閉じる、与信の枠（1.1.0）
+            $id = (int)$_POST['id']; $r = buyer_rule($id);
+            $num = function (string $k): ?int { $v = str_replace([',', '円', ' '], '', mb_convert_kana(trim((string)($_POST[$k] ?? '')), 'as')); if ($v === '') { return null; } if (!preg_match('/^\d{1,12}$/', $v)) { throw new RuntimeException('金額は 0 以上の数字で入れてください'); } return (int)$v; };
+            $open = empty($_POST['opened']) ? 0 : 1;
+            $lim = $num('credit_limit'); $ar = $num('ar_balance');
+            db()->prepare('UPDATE buyer_rules SET opened=?, opened_at=CASE WHEN ?=1 AND opened=0 THEN ? ELSE opened_at END, credit_limit=?, ar_balance=?, ar_date=CASE WHEN ar_balance<>? THEN ? ELSE ar_date END WHERE company_id=?')
+              ->execute([$open, $open, now(), $lim, (int)$ar, (int)$ar, date('Y-m-d'), $id]);
+            flash(($open ? 'AI の窓口を開けています。' : 'AI の窓口を閉じています（この取引先の鍵は、どれも使えません）。') . '与信の枠を保存しました。'); go('admin.php?p=company&id=' . $id);
+        }
         if ($a === 'prices_csv' || $a === 'products_csv') {
             if (empty($_FILES['csv']['tmp_name'])) { throw new RuntimeException('CSVファイルを選んでください'); }
             $raw = file_get_contents($_FILES['csv']['tmp_name']);
             if (!mb_check_encoding($raw, 'UTF-8')) { $raw = mb_convert_encoding($raw, 'UTF-8', 'SJIS-win'); }
             $raw = preg_replace('/^\xEF\xBB\xBF/', '', $raw);
             $rows = array_map('str_getcsv', preg_split('/\r\n|\n|\r/', trim($raw)));
-            array_shift($rows);   // 見出し行
+            $head = array_map('trim', array_shift($rows) ?: []);   // 見出し行
             $n = 0;
             db()->beginTransaction();
             if ($a === 'prices_csv') {
@@ -76,12 +86,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             $st = db()->prepare('INSERT INTO products(code,name,unit,price,active) VALUES(?,?,?,?,?)
                                  ON CONFLICT(code) DO UPDATE SET name=excluded.name, unit=excluded.unit, price=excluded.price, active=excluded.active');
+            // 6列目からは見出しの名前で読む（1.1.0）。列が無い CSV（前の版の5列）なら、入っている仕様はそのまま残す
+            $spec = [];
+            foreach ($head as $i => $t) { if ($i >= 5 && ($c = array_search($t, SPEC_COLS + ['alt' => '代替品番'], true))) { $spec[$i] = $c; } }
             foreach ($rows as $r) {
                 if (count($r) < 2 || trim($r[0]) === '') { continue; }
                 // 数字でない標準単価（「オープン」など）は空として扱う（0円にしない。注文では単価要確認になる）
                 $pv = isset($r[3]) ? str_replace(',', '', trim($r[3])) : '';
                 $price = $pv !== '' && is_numeric($pv) ? (int)$pv : null;
                 $st->execute([trim($r[0]), trim($r[1]), trim($r[2] ?? ''), $price, isset($r[4]) && trim($r[4]) === '0' ? 0 : 1]); $n++;
+                foreach ($spec as $i => $c) { if (isset($r[$i])) { db()->prepare("UPDATE products SET $c=? WHERE code=?")->execute([mb_substr(trim($r[$i]), 0, 300), trim($r[0])]); } }
             }
             db()->commit(); flash($n . '件の商品を取り込みました。'); go('admin.php?p=products');
         }
@@ -91,7 +105,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($st->fetchColumn() !== 'active') { throw new RuntimeException('利用中の取引先を選んでください'); }
             $uid = (int)($_POST['user'] ?? 0);
             if ($uid) { $st = db()->prepare('SELECT 1 FROM users WHERE id=? AND company_id=?'); $st->execute([$uid, $cid]); if (!$st->fetchColumn()) { $uid = 0; } }
-            $src = (string)$_POST['source']; if (!isset(SOURCE_LABEL[$src]) || $src === 'web') { $src = 'other'; }
+            $src = (string)$_POST['source']; if (!isset(SOURCE_LABEL[$src]) || $src === 'web' || $src === 'ai') { $src = 'other'; }
             if (cfg('proxy_require_name') && trim((string)($_POST['entered_by'] ?? '')) === '') { throw new RuntimeException('入力した人の名前を入れてください'); }
             $lines = [];
             foreach ((array)($_POST['code'] ?? []) as $i => $code) { $lines[] = [$code, (float)str_replace(',', '', (string)($_POST['qty'][$i] ?? '0')), $_POST['price'][$i] ?? '']; }
@@ -193,7 +207,7 @@ if ($p === 'order') {
     if (!$o) { http_response_code(404); page_head('見つかりません', $HEAD); echo '<h1>注文が見つかりません</h1>'; page_foot(); exit; }
     page_head('受注 ' . $o['no'] . '｜管理', $HEAD);
     echo '<p><a href="admin.php?p=orders">← 受注一覧</a></p><h1>受注 ' . h($o['no']) . ' ' . badge($o['status']) . '</h1>';
-    echo '<div class="grid2"><div class="card"><b>' . h($o['cname']) . '</b>（' . h($o['ccode'] ?: 'コード未設定') . '）<br>注文者 ' . ($o['uname'] ? h($o['uname']) . '（' . h($o['uemail']) . '）' : '指定なし') . '<br>入力経路 <b>' . h(SOURCE_LABEL[$o['source']] ?? $o['source']) . '</b>' . ($o['source'] !== 'web' ? '（商社が代理入力）' : '') . '<br>注文日時 ' . h($o['created'])
+    echo '<div class="grid2"><div class="card"><b>' . h($o['cname']) . '</b>（' . h($o['ccode'] ?: 'コード未設定') . '）<br>注文者 ' . ($o['uname'] ? h($o['uname']) . '（' . h($o['uemail']) . '）' : '指定なし') . '<br>入力経路 <b>' . h(SOURCE_LABEL[$o['source']] ?? $o['source']) . '</b>' . ($o['source'] === 'ai' ? '（得意先の AI が申し込み）' : ($o['source'] !== 'web' ? '（商社が代理入力）' : '')) . '<br>注文日時 ' . h($o['created'])
        . '<br>希望納期 ' . h($o['want_date'] ?: '—') . '<br>得意先の注文番号 ' . h($o['customer_po'] ?: '—') . '<br>備考 ' . h($o['note'] ?: '—') . '</div>'
        . '<div class="card"><b>出荷先</b><br>' . h($o['ship_name']) . '<br>〒' . h($o['ship_zip']) . ' ' . h($o['ship_addr']) . '<br>' . h($o['ship_tel']) . (ship_text($o) !== '' ? '<br><b>' . h(ship_text($o)) . '</b>' : '') . '</div></div>';
     echo '<div class="card tw"><table><tr><th>行</th><th>品番</th><th>品名</th><th class="n">数量</th><th>単位</th><th class="n">単価</th><th>単価の出どころ</th><th class="n">金額</th></tr>';
@@ -204,6 +218,16 @@ if ($p === 'order') {
     }
     echo '<tr><th colspan="7" style="text-align:right">合計（税抜）</th><th class="n">' . yen($o['total']) . '</th></tr></table>'
        . ($cust ? '<p class="note src-customer">取引先が入力した単価があります。受注済にする前に確かめてください。</p>' : '') . '</div>';
+    if (in_array($o['status'], ['requested', 'accepted', 'preparing'], true) && credit_over((int)$o['company_id'], (int)$o['total'], (int)$o['id'])) {
+        $br = buyer_rule((int)$o['company_id']);
+        echo '<div class="flash ng">与信の枠を超えています。枠 ' . yen($br['credit_limit']) . '／この注文のほかに使っている額 ' . yen(credit_used((int)$o['company_id'], (int)$o['id'])) . '／この注文 ' . yen($o['total']) . '</div>';
+    }
+    $rq = db()->prepare('SELECT q.*, k.label FROM buyer_requests q JOIN buyer_keys k ON k.id=q.key_id WHERE q.order_id=?'); $rq->execute([$o['id']]);
+    if ($q = $rq->fetch()) {
+        $why = json_decode((string)$q['reasons'], true) ?: [];
+        echo '<h2>AI の申し込みの中身</h2><div class="card">鍵の名前 <b>' . h($q['label']) . '</b>／申し込み番号 ' . h($q['no']) . '<br>' . ($q['decided_by'] ? '得意先の <b>' . h($q['decided_by']) . '</b> さんが承認（' . h($q['decided']) . '）' : '得意先が決めた範囲の中なので、人の承認なしで届きました')
+           . ($why ? '<br>承認が要った理由：' . h(implode('／', $why)) : '') . '</div>' . buyer_lines_table(json_decode($q['lines'], true)) . '<p class="note">仕様は、AI が見積を取ったときの商品マスタの記載です。受注済にする前に、在庫・納期と、似た品番との取り違えが無いかを確かめてください。</p>';
+    }
     $next = KWO_NEXT[$o['status']] ?? [];
     if ($next) {
         $shipping = array_intersect($next, ['preparing', 'shipped']) || $o['status'] === 'accepted';
@@ -245,6 +269,8 @@ if ($p === 'ailog') {
     }
     if (!$rows) { echo '<tr><td colspan="5" class="note">まだ記録はありません。</td></tr>'; }
     echo '</table></div>';
+    echo '<h2>得意先の AI がしたこと</h2><p class="note">取引先の AI が、窓口（kwo_buyer.php）からしたことです。得意先の AI は、自社の価格で部品を探す・見積を取る・申し込む・自社の注文を見る、だけができます。</p>'
+       . buyer_log_table(db()->query('SELECT l.*, k.label, c.name cname FROM buyer_log l JOIN buyer_keys k ON k.id=l.key_id JOIN companies c ON c.id=l.company_id ORDER BY l.id DESC LIMIT 200')->fetchAll(), true);
     page_foot(); exit;
 }
 
@@ -278,6 +304,14 @@ if ($p === 'company') {
     echo '<div class="card"><b>登録している人</b><ul style="padding-left:1.2em">';
     foreach ($u as $r) { echo '<li>' . h($r['name']) . '（' . h($r['email']) . '）' . ($r['verified'] ? '' : ' メール未確認') . '</li>'; }
     echo '</ul></div></div>';
+    $br = buyer_rule((int)$c['id']);
+    echo '<h2>得意先の AI の窓口と、与信の枠</h2><div class="grid2"><form method="post" class="card">' . csrf_field() . '<input type="hidden" name="a" value="buyer"><input type="hidden" name="id" value="' . (int)$c['id'] . '">'
+       . '<label class="ck"><input type="checkbox" name="opened" value="1"' . ($br['opened'] ? ' checked' : '') . '> この取引先の AI に、窓口を開ける</label><p class="note">外すと、この取引先の鍵はどれもすぐ使えなくなります。</p>'
+       . '<label for="credit_limit">与信の枠（円・空なら枠なし）</label><input id="credit_limit" name="credit_limit" inputmode="numeric" value="' . h($br['credit_limit']) . '">'
+       . '<label for="ar_balance">売掛の残高（円・基幹の数字を入れる）</label><input id="ar_balance" name="ar_balance" inputmode="numeric" value="' . h($br['ar_balance']) . '">'
+       . '<p class="note">残高は手で入れます' . ($br['ar_date'] ? '（最後に変えた日 ' . h($br['ar_date']) . '）' : '') . '。残高と、進行中の注文（注文受付〜出荷済）の合計が枠を超えると、AI と画面からの注文を止めます。代理入力は止めず、受注の画面で知らせます。枠の金額は得意先に見せません。</p><button class="btn">保存</button></form>'
+       . '<div class="card"><b>いまの様子</b><br>枠を使っている額 ' . yen(credit_used((int)$c['id'])) . ($br['credit_limit'] !== null ? '／' . yen($br['credit_limit']) : '（枠なし）') . '<br>決まりの確かめ ' . ($br['agreed_at'] ? h($br['agreed_by'] . '（' . $br['agreed_at'] . '）') : 'まだ')
+       . '<br><br><b>得意先が決めた、AI に任せる範囲</b><br>' . ($br['always_ok'] ? 'すべて人が承認する' : '範囲の中は人の承認なしで届く') . '<br>1回の上限 ' . yen($br['per_order']) . '／1か月の上限 ' . yen($br['per_month']) . '<br>品番の範囲 ' . h($br['codes'] !== '' ? str_replace("\n", '、', $br['codes']) : 'すべて') . '</div></div>';
     $pr = db()->prepare('SELECT x.code, x.price, p.name, p.price std FROM prices x LEFT JOIN products p ON p.code=x.code WHERE x.company_id=? ORDER BY x.code'); $pr->execute([$c['id']]);
     echo '<h2>得意先別の価格</h2><div class="card"><form method="post" enctype="multipart/form-data" class="row">' . csrf_field() . '<input type="hidden" name="a" value="prices_csv"><input type="hidden" name="id" value="' . (int)$c['id'] . '">'
        . '<input type="file" name="csv" accept=".csv,text/csv" style="max-width:320px" aria-label="得意先別価格のCSV"><label class="row" style="font-weight:400"><input type="checkbox" name="replace" value="1" style="width:auto"> いまの価格を消して入れ替える</label><button class="btn ghost sm">CSVを取り込む</button></form>'
@@ -291,10 +325,10 @@ if ($p === 'products') {
     page_head('商品｜管理', $HEAD);
     echo '<h1>商品（品番）</h1><div class="card"><form method="post" enctype="multipart/form-data" class="row">' . csrf_field() . '<input type="hidden" name="a" value="products_csv">'
        . '<input type="file" name="csv" accept=".csv,text/csv" style="max-width:320px" aria-label="商品のCSV"><button class="btn ghost sm">CSVを取り込む</button></form>'
-       . '<p class="note">CSV は「品番,品名,単位,標準単価,有効(1/0)」（1行目は見出し）。同じ品番は上書きします。標準単価を空にすると、得意先別の価格が無い取引先は単価を入力して注文します。</p></div>';
+       . '<p class="note">CSV は「品番,品名,単位,標準単価,有効(1/0)」（1行目は見出し）。同じ品番は上書きします。6列目から先は、見出しに「' . implode('」「', SPEC_COLS) . '」「代替品番」と書いた列を仕様として読みます（列が無ければ、入っている仕様はそのまま）。仕様は、得意先の AI と承認する人が、品番の読み違いを見つけるために使います。標準単価を空にすると、得意先別の価格が無い取引先は単価を入力して注文します。</p></div>';
     $rows = db()->query('SELECT * FROM products ORDER BY code')->fetchAll();
-    echo '<div class="card tw"><table><tr><th>品番</th><th>品名</th><th>単位</th><th class="n">標準単価</th><th>有効</th></tr>';
-    foreach ($rows as $r) { echo '<tr><td>' . h($r['code']) . '</td><td>' . h($r['name']) . '</td><td>' . h($r['unit']) . '</td><td class="n">' . yen($r['price']) . '</td><td>' . ($r['active'] ? '○' : '—') . '</td></tr>'; }
+    echo '<div class="card tw"><table><tr><th>品番</th><th>品名</th><th>仕様</th><th>単位</th><th class="n">標準単価</th><th>有効</th></tr>';
+    foreach ($rows as $r) { echo '<tr><td>' . h($r['code']) . '</td><td>' . h($r['name']) . '</td><td class="note">' . h(implode('／', spec_of($r))) . '</td><td>' . h($r['unit']) . '</td><td class="n">' . yen($r['price']) . '</td><td>' . ($r['active'] ? '○' : '—') . '</td></tr>'; }
     echo '</table></div>';
     page_foot(); exit;
 }
