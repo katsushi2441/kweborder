@@ -19,6 +19,13 @@ def free_port():
     raise SystemExit("空きポートがありません")
 
 
+
+def _die_with_parent():
+    """試験が途中で止められたとき（時間切れ・強制終了）に、起こした php のサーバーも一緒に終わらせる。
+    2026-12-29: 止められた試験のサーバーが 45 個残り、18400番台のポートを埋めていた。"""
+    import ctypes, signal
+    ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)   # PR_SET_PDEATHSIG
+
 class Site:
     def __init__(self, src, demo_set="parts", extra="", keep=None):
         self.w = keep or pathlib.Path(tempfile.mkdtemp(prefix="kwo_t_"))
@@ -26,7 +33,7 @@ class Site:
         (self.w / "kwo_config.php").write_text(f"""<?php return ['site'=>'Kurage Web Order','seller'=>'試験商事','admin_user'=>'admin','admin_hash'=>'','admin_pass'=>'testpass',
  'demo'=>true,'demo_set'=>'{demo_set}','public_url'=>'','api_token'=>'t0ken-for-local-test-only',{extra}];""")
         self.port = free_port(); self.u = f"http://127.0.0.1:{self.port}/"
-        self.p = subprocess.Popen(["php", "-S", f"127.0.0.1:{self.port}", "-t", str(self.w)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.p = subprocess.Popen(["php", "-S", f"127.0.0.1:{self.port}", "-t", str(self.w)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=_die_with_parent)
         for _ in range(50):
             try: urllib.request.urlopen(self.u, timeout=10).read(); break
             except urllib.error.HTTPError: break
@@ -40,7 +47,7 @@ class Site:
         """同じデータを、別々の PHP のサーバーから同時に触る（php -S の1つのサーバーは1件ずつしか処理しないため）"""
         self.more = getattr(self, "more", []); here = self.u; urls = []; out = [None] * len(jobs)
         for _ in jobs:
-            port = free_port(); urls.append(f"http://127.0.0.1:{port}/"); self.more.append(subprocess.Popen(["php", "-S", f"127.0.0.1:{port}", "-t", str(self.w)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            port = free_port(); urls.append(f"http://127.0.0.1:{port}/"); self.more.append(subprocess.Popen(["php", "-S", f"127.0.0.1:{port}", "-t", str(self.w)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=_die_with_parent))
             for _ in range(50):
                 try: urllib.request.urlopen(urls[-1], timeout=10).read(); break
                 except OSError: time.sleep(.1)
